@@ -18,9 +18,11 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from xml.sax.saxutils import escape as xml_escape
 
 IS_WIN = sys.platform == "win32"
 
@@ -73,6 +75,9 @@ COLORS = {
 RESET = "\033[0m"
 
 MODE_TITLES = {"quick": "быстрый", "base": "базовый", "full": "расширенный"}
+
+TASK_NAME = "pc_check_elevated"
+TEMP_CACHE_MAX_AGE = 120.0
 
 
 @dataclass
@@ -272,7 +277,194 @@ def check_uptime() -> list[Check]:
     return [Check("Время работы", value, "ИНФО")]
 
 
-def check_temperature() -> list[Check]:
+def is_admin() -> bool:
+    if not IS_WIN:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _temp_cache_path() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "pc_check", "temperature.txt")
+
+
+def _cache_mtime() -> float | None:
+    try:
+        return os.path.getmtime(_temp_cache_path())
+    except OSError:
+        return None
+
+
+def _read_temp_cache(max_age: float | None = None) -> float | None:
+    path = _temp_cache_path()
+    try:
+        if max_age is not None and time.time() - os.path.getmtime(path) > max_age:
+            return None
+        with open(path, encoding="utf-8") as handle:
+            return float(handle.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _wait_cache_update(old_mtime: float | None, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        mtime = _cache_mtime()
+        if mtime is not None and mtime != old_mtime:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _task_exists() -> bool:
+    if not IS_WIN:
+        return False
+    try:
+        proc = subprocess.run(
+            ["schtasks", "/Query", "/TN", TASK_NAME],
+            capture_output=True,
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _run_task() -> bool:
+    if not IS_WIN:
+        return False
+    try:
+        proc = subprocess.run(
+            ["schtasks", "/Run", "/TN", TASK_NAME],
+            capture_output=True,
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _register_task() -> bool:
+    if not IS_WIN:
+        return False
+    script = os.path.abspath(__file__)
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    exe = pythonw if os.path.exists(pythonw) else sys.executable
+    domain = os.environ.get("USERDOMAIN", "")
+    user = os.environ.get("USERNAME", "")
+    user_id = f"{domain}\\{user}" if domain else user
+    args = f'"{script}" --write-temp'
+    xml = f'''<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers />
+  <Principals>
+    <Principal id="Author">
+      <UserId>{xml_escape(user_id)}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{xml_escape(exe)}</Command>
+      <Arguments>{xml_escape(args)}</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+'''
+    xml_path = os.path.join(tempfile.gettempdir(), "pc_check_task.xml")
+    try:
+        with open(xml_path, "w", encoding="utf-16") as handle:
+            handle.write(xml)
+        proc = subprocess.run(
+            ["schtasks", "/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"],
+            capture_output=True,
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _write_temp_cache() -> int:
+    temp, error = _query_temperature()
+    path = _temp_cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(f"{temp:.1f}\n" if temp is not None else f"ERR:{error}\n")
+        os.replace(tmp, path)
+    except OSError:
+        return 1
+    return 0
+
+
+def _elevate(script_args: str) -> bool:
+    if not IS_WIN:
+        return False
+    try:
+        result = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            "runas",
+            sys.executable,
+            f'"{os.path.abspath(__file__)}" {script_args}',
+            os.path.dirname(os.path.abspath(__file__)) or None,
+            0,
+        )
+    except Exception:
+        return False
+    return result > 32
+
+
+def _setup_elevated() -> int:
+    if not IS_WIN:
+        print("Только Windows")
+        return 1
+    if is_admin():
+        ok = _register_task()
+        if ok:
+            before = _cache_mtime()
+            _run_task()
+            _wait_cache_update(before, 10.0)
+        print("Задача создана" if ok else "Не удалось создать задачу")
+        return 0 if ok else 1
+    before = _cache_mtime()
+    print("Запуск с правами администратора: подтвердите запрос UAC...")
+    if not _elevate("--setup-elevated"):
+        print("Запрос прав администратора отменён.")
+        return 1
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if _cache_mtime() not in (None, before):
+            temp = _read_temp_cache()
+            if temp is not None:
+                print(f"Готово. Температура: {temp:.0f} °C. Права администратора больше не нужны.")
+            else:
+                print("Задача создана, но датчик температуры недоступен.")
+            return 0
+        time.sleep(0.3)
+    if _task_exists():
+        print("Задача создана, но температуру получить не удалось.")
+        return 0
+    print("Не удалось настроить: запрос прав не подтверждён.")
+    return 1
+
+
+def _query_temperature() -> tuple[float | None, str]:
     out = run_ps(
         r"try { (Get-CimInstance -Namespace root/WMI -ClassName MSAcpi_ThermalZoneTemperature "
         r"-ErrorAction Stop | ForEach-Object { [math]::Round($_.CurrentTemperature / 10 - 273.15, 1) }) -join ',' } "
@@ -280,8 +472,8 @@ def check_temperature() -> list[Check]:
     )
     if out and out.startswith("ERR:"):
         if "PermissionDenied" in out:
-            return [Check("Температура", "Нужны права администратора", "Н/Д")]
-        return [Check("Температура", "Датчик недоступен", "Н/Д")]
+            return None, "admin"
+        return None, "unavailable"
     temps: list[float] = []
     if out:
         for part in out.split(","):
@@ -290,8 +482,31 @@ def check_temperature() -> list[Check]:
             except ValueError:
                 pass
     if not temps:
-        return [Check("Температура", "Датчик недоступен", "Н/Д")]
-    hottest = max(temps)
+        return None, "unavailable"
+    return max(temps), ""
+
+
+def check_temperature() -> list[Check]:
+    if not IS_WIN:
+        return [Check("Температура", "Только Windows", "Н/Д")]
+    hottest: float | None = None
+    if is_admin():
+        hottest, error = _query_temperature()
+        if hottest is None:
+            text = "Нужны права администратора" if error == "admin" else "Датчик недоступен"
+            return [Check("Температура", text, "Н/Д")]
+    else:
+        hottest = _read_temp_cache(max_age=TEMP_CACHE_MAX_AGE)
+        if hottest is None and _task_exists():
+            before = _cache_mtime()
+            if _run_task() and _wait_cache_update(before, 5.0):
+                hottest = _read_temp_cache()
+        if hottest is None:
+            return [Check(
+                "Температура",
+                "Нужны права администратора (разово: --setup-elevated)",
+                "Н/Д",
+            )]
     status = "ПРОБЛЕМА" if hottest >= 85 else "ВНИМАНИЕ" if hottest >= 75 else "OK"
     return [Check("Температура", f"{hottest:.0f} °C (максимум зон)", status)]
 
@@ -467,7 +682,18 @@ def main(argv: list[str] | None = None) -> int:
         help="quick - только главное; base - базовый набор (по умолчанию); full - расширенный набор",
     )
     parser.add_argument("--no-color", action="store_true", help="отключить цвет")
+    parser.add_argument(
+        "--setup-elevated",
+        action="store_true",
+        help="разово настроить чтение температуры без запроса прав администратора",
+    )
+    parser.add_argument("--write-temp", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+
+    if args.write_temp:
+        return _write_temp_cache()
+    if args.setup_elevated:
+        return _setup_elevated()
 
     started = time.perf_counter()
     checks: list[Check] = []
