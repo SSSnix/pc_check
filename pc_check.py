@@ -85,6 +85,15 @@ class Check:
 # ---------------------------------------------------------------- helpers
 
 
+def configure_stdio() -> None:
+    """Перевести stdout/stderr в UTF-8, чтобы русский текст не ломался в пайпах и IDE."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def run_ps(script: str, timeout: float = 15.0) -> str | None:
     """Выполнить команду PowerShell и вернуть stdout. None при ошибке."""
     if not IS_WIN:
@@ -445,6 +454,7 @@ def render(checks: list[Check], color: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     parser = argparse.ArgumentParser(
         description="Быстрая проверка состояния ПК.",
         epilog="Коды выхода: 0 - всё в норме, 1 - есть предупреждения, 2 - есть проблемы.",
