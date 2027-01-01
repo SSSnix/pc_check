@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""Быстрая проверка состояния ПК.
+
+Запуск из терминала:
+    py pc_check.py            # базовый режим
+    py pc_check.py quick      # только главное, 1-2 секунды
+    py pc_check.py full       # расширенный режим
+    py pc_check.py base --no-color
+
+Коды выхода: 0 - всё в норме, 1 - есть предупреждения, 2 - есть проблемы.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+
+IS_WIN = sys.platform == "win32"
+
+if IS_WIN:
+    import ctypes
+    import winreg
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", wintypes.DWORD),
+            ("dwMemoryLoad", wintypes.DWORD),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    kernel32.GetSystemTimes.argtypes = [ctypes.POINTER(FILETIME)] * 3
+    kernel32.GetSystemTimes.restype = wintypes.BOOL
+    kernel32.GetTickCount64.argtypes = []
+    kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+    kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetDriveTypeW.restype = wintypes.UINT
+    kernel32.GetDiskFreeSpaceExW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.POINTER(ctypes.c_ulonglong),
+        ctypes.c_void_p,
+    ]
+    kernel32.GetDiskFreeSpaceExW.restype = wintypes.BOOL
+
+CREATE_NO_WINDOW = 0x08000000
+
+COLORS = {
+    "OK": "\033[32m",
+    "ВНИМАНИЕ": "\033[33m",
+    "ПРОБЛЕМА": "\033[1;31m",
+    "ИНФО": "\033[36m",
+    "Н/Д": "\033[90m",
+}
+RESET = "\033[0m"
+
+MODE_TITLES = {"quick": "быстрый", "base": "базовый", "full": "расширенный"}
+
+
+@dataclass
+class Check:
+    name: str
+    value: str
+    status: str  # OK | ВНИМАНИЕ | ПРОБЛЕМА | ИНФО | Н/Д
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def run_ps(script: str, timeout: float = 15.0) -> str | None:
+    """Выполнить команду PowerShell и вернуть stdout. None при ошибке."""
+    if not IS_WIN:
+        return None
+    full = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", full],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
+
+
+def fmt_gb(num_bytes: float) -> str:
+    gb = num_bytes / (1024 ** 3)
+    return f"{gb:.1f} ГБ" if gb < 100 else f"{gb:.0f} ГБ"
+
+
+def fmt_uptime(seconds: float) -> str:
+    days, rem = divmod(int(seconds), 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    parts = []
+    if days:
+        parts.append(f"{days} д")
+    if hours or days:
+        parts.append(f"{hours} ч")
+    parts.append(f"{minutes} мин")
+    return " ".join(parts)
+
+
+def memory_status() -> "MEMORYSTATUSEX | None":
+    if not IS_WIN:
+        return None
+    mem = MEMORYSTATUSEX()
+    mem.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if not kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+        return None
+    return mem
+
+
+# ---------------------------------------------------------------- checks
+
+
+def check_cpu(sample: float) -> list[Check]:
+    if not IS_WIN:
+        return [Check("Загрузка процессора", "Только Windows", "Н/Д")]
+
+    def sample_times():
+        idle, kern, user = FILETIME(), FILETIME(), FILETIME()
+        if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+            return None
+        return tuple((t.dwHighDateTime << 32) | t.dwLowDateTime for t in (idle, kern, user))
+
+    first = sample_times()
+    time.sleep(sample)
+    second = sample_times()
+    if first is None or second is None:
+        return [Check("Загрузка процессора", "Не удалось измерить", "Н/Д")]
+    idle = second[0] - first[0]
+    total = (second[1] - first[1]) + (second[2] - first[2])
+    if total <= 0:
+        return [Check("Загрузка процессора", "Не удалось измерить", "Н/Д")]
+    load = max(0.0, min(100.0, (1 - idle / total) * 100))
+    status = "ПРОБЛЕМА" if load >= 95 else "ВНИМАНИЕ" if load >= 85 else "OK"
+    return [Check("Загрузка процессора", f"{load:.0f}%", status)]
+
+
+def check_memory() -> list[Check]:
+    mem = memory_status()
+    if mem is None:
+        return [Check("Оперативная память", "Только Windows", "Н/Д") if not IS_WIN else
+                Check("Оперативная память", "Не удалось получить данные", "Н/Д")]
+    used = mem.ullTotalPhys - mem.ullAvailPhys
+    load = used / mem.ullTotalPhys * 100
+    status = "ПРОБЛЕМА" if load >= 92 else "ВНИМАНИЕ" if load >= 80 else "OK"
+    value = f"{load:.0f}% ({fmt_gb(used)} из {fmt_gb(mem.ullTotalPhys)})"
+    return [Check("Оперативная память", value, status)]
+
+
+def check_pagefile() -> list[Check]:
+    mem = memory_status()
+    if mem is None or mem.ullTotalPageFile == 0:
+        return [Check("Виртуальная память", "Нет данных", "Н/Д")]
+    used = mem.ullTotalPageFile - mem.ullAvailPageFile
+    load = used / mem.ullTotalPageFile * 100
+    status = "ПРОБЛЕМА" if load >= 92 else "ВНИМАНИЕ" if load >= 80 else "OK"
+    value = f"{load:.0f}% ({fmt_gb(used)} из {fmt_gb(mem.ullTotalPageFile)})"
+    return [Check("Виртуальная память", value, status)]
+
+
+def check_disks() -> list[Check]:
+    if not IS_WIN:
+        return [Check("Диски", "Только Windows", "Н/Д")]
+    checks: list[Check] = []
+    for code in range(ord("C"), ord("Z") + 1):
+        letter = chr(code)
+        root = f"{letter}:\\"
+        if kernel32.GetDriveTypeW(root) != 3:  # 3 = DRIVE_FIXED
+            continue
+        free, total = ctypes.c_ulonglong(), ctypes.c_ulonglong()
+        if not kernel32.GetDiskFreeSpaceExW(root, ctypes.byref(free), ctypes.byref(total), None):
+            continue
+        if total.value == 0:
+            continue
+        pct = free.value / total.value * 100
+        status = "ПРОБЛЕМА" if pct < 5 else "ВНИМАНИЕ" if pct < 12 else "OK"
+        value = f"{pct:.0f}% свободно ({fmt_gb(free.value)} из {fmt_gb(total.value)})"
+        checks.append(Check(f"Диск {letter}:", value, status))
+    if not checks:
+        checks.append(Check("Диски", "Не найдены", "Н/Д"))
+    return checks
+
+
+def _ping_ms() -> float | None:
+    for host in ("1.1.1.1", "8.8.8.8"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(1.0)
+        started = time.perf_counter()
+        try:
+            sock.connect((host, 53))
+            return (time.perf_counter() - started) * 1000
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    return None
+
+
+def _dns_ok(wait: float = 2.0) -> bool:
+    result = [False]
+
+    def run() -> None:
+        try:
+            socket.getaddrinfo("www.msftconnecttest.com", 443, type=socket.SOCK_STREAM)
+            result[0] = True
+        except OSError:
+            pass
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(wait)
+    return result[0]
+
+
+def check_network() -> list[Check]:
+    ms = _ping_ms()
+    if ms is None:
+        return [Check("Сеть", "Нет доступа в интернет", "ВНИМАНИЕ")]
+    if not _dns_ok():
+        return [Check("Сеть", f"Интернет есть ({ms:.0f} мс), DNS не отвечает", "ВНИМАНИЕ")]
+    value = f"Интернет и DNS работают, задержка {ms:.0f} мс"
+    status = "OK" if ms < 300 else "ВНИМАНИЕ"
+    if ms >= 300:
+        value += " (высокая задержка)"
+    return [Check("Сеть", value, status)]
+
+
+def check_uptime() -> list[Check]:
+    if not IS_WIN:
+        return [Check("Время работы", "Только Windows", "Н/Д")]
+    seconds = kernel32.GetTickCount64() / 1000
+    days = int(seconds // 86400)
+    value = fmt_uptime(seconds)
+    if days >= 14:
+        return [Check("Время работы", f"{value} (давно не перезагружали)", "ВНИМАНИЕ")]
+    return [Check("Время работы", value, "ИНФО")]
+
+
+def check_temperature() -> list[Check]:
+    out = run_ps(
+        r"try { (Get-CimInstance -Namespace root/WMI -ClassName MSAcpi_ThermalZoneTemperature "
+        r"-ErrorAction Stop | ForEach-Object { [math]::Round($_.CurrentTemperature / 10 - 273.15, 1) }) -join ',' } "
+        r"catch { 'ERR:' + $_.CategoryInfo.Category }"
+    )
+    if out and out.startswith("ERR:"):
+        if "PermissionDenied" in out:
+            return [Check("Температура", "Нужны права администратора", "Н/Д")]
+        return [Check("Температура", "Датчик недоступен", "Н/Д")]
+    temps: list[float] = []
+    if out:
+        for part in out.split(","):
+            try:
+                temps.append(float(part.replace(",", ".")))
+            except ValueError:
+                pass
+    if not temps:
+        return [Check("Температура", "Датчик недоступен", "Н/Д")]
+    hottest = max(temps)
+    status = "ПРОБЛЕМА" if hottest >= 85 else "ВНИМАНИЕ" if hottest >= 75 else "OK"
+    return [Check("Температура", f"{hottest:.0f} °C (максимум зон)", status)]
+
+
+def check_top_processes() -> list[Check]:
+    out = run_ps(
+        '''Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 3 | '''
+        '''ForEach-Object { "$($_.ProcessName)|$([math]::Round($_.WorkingSet64 / 1MB))" }'''
+    )
+    if not out:
+        return [Check("Топ процессов", "Нет данных", "Н/Д")]
+    items = []
+    for line in out.splitlines():
+        if "|" in line:
+            name, _, mb = line.partition("|")
+            if mb.strip().isdigit():
+                items.append(f"{name} {mb.strip()} МБ")
+    if not items:
+        return [Check("Топ процессов", "Нет данных", "Н/Д")]
+    return [Check("Топ процессов (память)", ", ".join(items), "ИНФО")]
+
+
+def check_smart() -> list[Check]:
+    out = run_ps(
+        '''Get-PhysicalDisk -ErrorAction Stop | '''
+        '''ForEach-Object { "$($_.FriendlyName)|$($_.HealthStatus)|$($_.OperationalStatus)" }'''
+    )
+    if not out:
+        return [Check("Здоровье дисков (SMART)", "Нет данных", "Н/Д")]
+    checks: list[Check] = []
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) < 3:
+            continue
+        name, health, state = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        status = "OK" if health.lower() == "healthy" and state.lower() == "ok" else "ПРОБЛЕМА"
+        checks.append(Check(f"SMART: {name or 'диск'}", f"состояние {health}, {state}", status))
+    if not checks:
+        return [Check("Здоровье дисков (SMART)", "Нет данных", "Н/Д")]
+    return checks
+
+
+def check_startup() -> list[Check]:
+    if not IS_WIN:
+        return [Check("Автозагрузка", "Только Windows", "Н/Д")]
+    paths = [
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"),
+    ]
+    total = 0
+    for root, path in paths:
+        try:
+            with winreg.OpenKey(root, path) as key:
+                index = 0
+                while True:
+                    try:
+                        winreg.EnumValue(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                total += index
+        except OSError:
+            continue
+    status = "ВНИМАНИЕ" if total > 12 else "ИНФО"
+    value = f"{total} программ в автозагрузке (реестр)"
+    if total > 12:
+        value += ", много"
+    return [Check("Автозагрузка", value, status)]
+
+
+def check_services() -> list[Check]:
+    out = run_ps(
+        r"Get-CimInstance Win32_Service -ErrorAction Stop | "
+        r"Where-Object { $_.StartMode -eq 'Auto' -and $_.State -ne 'Running' } | "
+        r"ForEach-Object { $_.Name }"
+    )
+    if out is None:
+        return [Check("Службы", "Нет данных", "Н/Д")]
+    names = [line.strip() for line in out.splitlines() if line.strip()]
+    if not names:
+        return [Check("Службы (авто)", "Все автоматические службы работают", "OK")]
+    shown = ", ".join(names[:3])
+    if len(names) > 3:
+        shown += f" и ещё {len(names) - 3}"
+    return [Check("Службы (авто)", f"Не запущены {len(names)}: {shown}", "ВНИМАНИЕ")]
+
+
+def check_battery() -> list[Check]:
+    out = run_ps(
+        "(Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | "
+        "Select-Object -First 1).EstimatedChargeRemaining"
+    )
+    if not out or not out.strip().isdigit():
+        return [Check("Батарея", "Не найдена (настольный ПК)", "Н/Д")]
+    charge = int(out.strip())
+    status = "ВНИМАНИЕ" if charge < 15 else "OK"
+    return [Check("Батарея", f"заряд {charge}%", status)]
+
+
+def check_eventlog() -> list[Check]:
+    out = run_ps(
+        "(Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=1,2; "
+        "StartTime=(Get-Date).AddDays(-1)} -ErrorAction SilentlyContinue | Measure-Object).Count",
+        timeout=20.0,
+    )
+    if out is None or not out.strip().isdigit():
+        return [Check("Ошибки в журнале (24 ч)", "Нет данных", "Н/Д")]
+    count = int(out.strip())
+    if count == 0:
+        return [Check("Ошибки в журнале (24 ч)", "0 ошибок и критических событий", "OK")]
+    status = "ВНИМАНИЕ" if count > 20 else "ИНФО"
+    return [Check("Ошибки в журнале (24 ч)", f"{count} ошибок и критических событий", status)]
+
+
+# ---------------------------------------------------------------- output
+
+
+def enable_ansi() -> None:
+    if not IS_WIN:
+        return
+    try:
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = wintypes.DWORD()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+def truncate(text: str, width: int) -> str:
+    if len(text) <= width:
+        return text
+    return text[: width - 3] + "..."
+
+
+def render(checks: list[Check], color: bool) -> None:
+    name_w = max(len("Проверка"), max(len(c.name) for c in checks)) if checks else len("Проверка")
+    name_w = min(name_w, 28)
+    cols, _ = shutil.get_terminal_size((100, 24))
+    val_w = max(28, min(64, cols - name_w - 18))
+    val_w = max(val_w, max(len(c.value) for c in checks) if checks else 28)
+    val_w = min(val_w, 64)
+    val_w = max(val_w, 28)
+
+    def paint(text: str, code: str) -> str:
+        return f"{code}{text}{RESET}" if color else text
+
+    border = "+" + "-" * (name_w + 2) + "+" + "-" * (val_w + 2) + "+" + "-" * 10 + "+"
+    print(border)
+    print(f"| {paint('Проверка'.ljust(name_w), '')} | {paint('Значение'.ljust(val_w), '')} | {paint('Статус'.ljust(8), '')} |")
+    print(border)
+    for check in checks:
+        name = truncate(check.name, name_w).ljust(name_w)
+        value = truncate(check.value, val_w).ljust(val_w)
+        status = check.status.ljust(8)
+        status = paint(status, COLORS.get(check.status, ""))
+        print(f"| {name} | {value} | {status} |")
+    print(border)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Быстрая проверка состояния ПК.",
+        epilog="Коды выхода: 0 - всё в норме, 1 - есть предупреждения, 2 - есть проблемы.",
+    )
+    parser.add_argument(
+        "mode",
+        nargs="?",
+        default="base",
+        choices=["quick", "base", "full"],
+        help="quick - только главное; base - базовый набор (по умолчанию); full - расширенный набор",
+    )
+    parser.add_argument("--no-color", action="store_true", help="отключить цвет")
+    args = parser.parse_args(argv)
+
+    started = time.perf_counter()
+    checks: list[Check] = []
+
+    checks += check_cpu(0.35 if args.mode == "quick" else 0.8)
+    checks += check_memory()
+    checks += check_disks()
+    checks += check_network()
+    checks += check_uptime()
+
+    if args.mode in ("base", "full"):
+        checks += check_pagefile()
+        checks += check_temperature()
+        checks += check_top_processes()
+
+    if args.mode == "full":
+        checks += check_smart()
+        checks += check_startup()
+        checks += check_services()
+        checks += check_battery()
+        checks += check_eventlog()
+
+    elapsed = time.perf_counter() - started
+    color = (not args.no_color) and os.environ.get("NO_COLOR") is None and sys.stdout.isatty()
+    if color:
+        enable_ansi()
+
+    print(f"Проверка ПК | режим: {MODE_TITLES[args.mode]}")
+    render(checks, color)
+
+    counts = {"OK": 0, "ВНИМАНИЕ": 0, "ПРОБЛЕМА": 0, "Н/Д": 0, "ИНФО": 0}
+    for check in checks:
+        counts[check.status] = counts.get(check.status, 0) + 1
+
+    summary_parts = [f"OK: {counts['OK']}"]
+    if counts["ИНФО"]:
+        summary_parts.append(f"инфо: {counts['ИНФО']}")
+    if counts["ВНИМАНИЕ"]:
+        summary_parts.append(f"внимание: {counts['ВНИМАНИЕ']}")
+    if counts["ПРОБЛЕМА"]:
+        summary_parts.append(f"проблемы: {counts['ПРОБЛЕМА']}")
+    if counts["Н/Д"]:
+        summary_parts.append(f"нет данных: {counts['Н/Д']}")
+    print("Итог: " + ", ".join(summary_parts))
+    print(f"Время: {elapsed:.2f} с")
+
+    if counts["ПРОБЛЕМА"]:
+        return 2
+    if counts["ВНИМАНИЕ"]:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
