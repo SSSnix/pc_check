@@ -54,6 +54,34 @@ py pc_check.py full       # расширенный режим
 py pc_check.py base --no-color
 ```
 
+### Запуск из любого места (`pc_check`)
+
+Чтобы не писать путь к скрипту, можно один раз создать обёртку в папке,
+которая уже есть в `PATH`:
+
+1. Создайте файл `%LOCALAPPDATA%\Microsoft\WindowsApps\pc_check.cmd`:
+
+   ```bat
+   @echo off
+   py "C:\Users\<имя>\AI Projects\PC checkup\pc_check.py" %*
+   ```
+
+2. Для Git Bash создайте рядом файл `pc_check` без расширения:
+
+   ```sh
+   #!/bin/sh
+   exec py "C:/Users/<имя>/AI Projects/PC checkup/pc_check.py" "$@"
+   ```
+
+После этого в cmd, PowerShell и Git Bash работает:
+
+```bash
+pc_check              # базовый режим
+pc_check quick        # только главное
+pc_check record       # запись замеров
+pc_check full --no-color
+```
+
 ### Флаги
 
 | Флаг | Что делает |
@@ -80,7 +108,7 @@ py pc_check.py base --no-color
 py pc_check.py record
 ```
 
-1. Скрипт создаёт `record.csv` в текущей папке и пишет строку на каждый замер.
+1. Скрипт создаёт `record.csv` в папке проекта и пишет строку на каждый замер.
    Поля через `;`: время от старта (с), ЦП (%), память (%), подкачка (%),
    температура (°C), свободное место на дисках C:–Z: (%). Файл нужен для
    разбора программами, поэтому он без заголовка.
@@ -121,7 +149,8 @@ py -m unittest -v
   на DNS.
 - Температура показывается по данным `MSAcpi_ThermalZoneTemperature`. На
   части ПК этот датчик недоступен — тогда статус будет `Н/Д`.
-- Режим `record` пишет файл в текущую папку и не спрашивает путь.
+- Режим `record` пишет `record.csv` в папку рядом с `pc_check.py` и не
+  спрашивает путь.
 
 ## Разработка
 

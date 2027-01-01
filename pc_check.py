@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 IS_WIN = sys.platform == "win32"
@@ -79,7 +80,7 @@ MODE_TITLES = {"quick": "быстрый", "base": "базовый", "full": "р�
 TASK_NAME = "pc_check_elevated"
 TEMP_CACHE_MAX_AGE = 120.0
 RECORD_INTERVAL = 0.5
-RECORD_FILE = "record.csv"
+RECORD_FILE = Path(__file__).resolve().parent / "record.csv"
 
 
 @dataclass
@@ -729,7 +730,7 @@ def _stat_check(
     return Check(name, value, status)
 
 
-def run_record(color: bool, path: str = RECORD_FILE) -> int:
+def run_record(color: bool, path: str | os.PathLike[str] = RECORD_FILE) -> int:
     stop = threading.Event()
 
     def wait_stop() -> None:
