@@ -66,10 +66,12 @@ py pc_check.py base --no-color
 
 ```bash
 py -m py_compile pc_check.py   # синтаксис
+py -m unittest -v              # тесты
 py pc_check.py quick --no-color
 ```
 
-Полный набор тестов пока не добавлен (см. план, этап 1).
+Тесты лежат в `test_pc_check.py` и используют только стандартный `unittest`.
+При изменении логики итогов или кода выхода обновляйте `TestSummary`.
 
 ## Git
 

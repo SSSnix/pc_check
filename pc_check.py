@@ -853,6 +853,34 @@ def enable_ansi() -> None:
         pass
 
 
+def summarize(checks: list[Check]) -> tuple[dict[str, int], int]:
+    """Посчитать статусы и код выхода без печати."""
+    counts = {"OK": 0, "ВНИМАНИЕ": 0, "ПРОБЛЕМА": 0, "Н/Д": 0, "ИНФО": 0}
+    for check in checks:
+        counts[check.status] = counts.get(check.status, 0) + 1
+    if counts["ПРОБЛЕМА"]:
+        code = 2
+    elif counts["ВНИМАНИЕ"]:
+        code = 1
+    else:
+        code = 0
+    return counts, code
+
+
+def format_summary(counts: dict[str, int]) -> str:
+    """Строка итога: все категории, кроме OK, только если они не нулевые."""
+    parts = [f"OK: {counts.get('OK', 0)}"]
+    for key, label in (
+        ("ИНФО", "инфо"),
+        ("ВНИМАНИЕ", "внимание"),
+        ("ПРОБЛЕМА", "проблемы"),
+        ("Н/Д", "нет данных"),
+    ):
+        if counts.get(key):
+            parts.append(f"{label}: {counts[key]}")
+    return "Итог: " + ", ".join(parts)
+
+
 def truncate(text: str, width: int) -> str:
     if len(text) <= width:
         return text
@@ -943,27 +971,10 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Проверка ПК | режим: {MODE_TITLES[args.mode]}")
     render(checks, color)
 
-    counts = {"OK": 0, "ВНИМАНИЕ": 0, "ПРОБЛЕМА": 0, "Н/Д": 0, "ИНФО": 0}
-    for check in checks:
-        counts[check.status] = counts.get(check.status, 0) + 1
-
-    summary_parts = [f"OK: {counts['OK']}"]
-    if counts["ИНФО"]:
-        summary_parts.append(f"инфо: {counts['ИНФО']}")
-    if counts["ВНИМАНИЕ"]:
-        summary_parts.append(f"внимание: {counts['ВНИМАНИЕ']}")
-    if counts["ПРОБЛЕМА"]:
-        summary_parts.append(f"проблемы: {counts['ПРОБЛЕМА']}")
-    if counts["Н/Д"]:
-        summary_parts.append(f"нет данных: {counts['Н/Д']}")
-    print("Итог: " + ", ".join(summary_parts))
+    counts, code = summarize(checks)
+    print(format_summary(counts))
     print(f"Время: {elapsed:.2f} с")
-
-    if counts["ПРОБЛЕМА"]:
-        return 2
-    if counts["ВНИМАНИЕ"]:
-        return 1
-    return 0
+    return code
 
 
 if __name__ == "__main__":
