@@ -74,10 +74,12 @@ COLORS = {
 }
 RESET = "\033[0m"
 
-MODE_TITLES = {"quick": "быстрый", "base": "базовый", "full": "расширенный"}
+MODE_TITLES = {"quick": "быстрый", "base": "базовый", "full": "расширенный", "record": "запись"}
 
 TASK_NAME = "pc_check_elevated"
 TEMP_CACHE_MAX_AGE = 120.0
+RECORD_INTERVAL = 0.5
+RECORD_FILE = "record.csv"
 
 
 @dataclass
@@ -149,29 +151,51 @@ def memory_status() -> "MEMORYSTATUSEX | None":
     return mem
 
 
+def _memory_percent() -> float | None:
+    mem = memory_status()
+    if mem is None or mem.ullTotalPhys == 0:
+        return None
+    return (mem.ullTotalPhys - mem.ullAvailPhys) / mem.ullTotalPhys * 100
+
+
+def _pagefile_percent() -> float | None:
+    mem = memory_status()
+    if mem is None or mem.ullTotalPageFile == 0:
+        return None
+    return (mem.ullTotalPageFile - mem.ullAvailPageFile) / mem.ullTotalPageFile * 100
+
+
 # ---------------------------------------------------------------- checks
+
+
+def _system_times() -> tuple[int, int, int] | None:
+    if not IS_WIN:
+        return None
+    idle, kern, user = FILETIME(), FILETIME(), FILETIME()
+    if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+        return None
+    return tuple((t.dwHighDateTime << 32) | t.dwLowDateTime for t in (idle, kern, user))
+
+
+def _cpu_percent(first: tuple[int, int, int], second: tuple[int, int, int]) -> float | None:
+    idle = second[0] - first[0]
+    total = (second[1] - first[1]) + (second[2] - first[2])
+    if total <= 0:
+        return None
+    return max(0.0, min(100.0, (1 - idle / total) * 100))
 
 
 def check_cpu(sample: float) -> list[Check]:
     if not IS_WIN:
         return [Check("Загрузка процессора", "Только Windows", "Н/Д")]
-
-    def sample_times():
-        idle, kern, user = FILETIME(), FILETIME(), FILETIME()
-        if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
-            return None
-        return tuple((t.dwHighDateTime << 32) | t.dwLowDateTime for t in (idle, kern, user))
-
-    first = sample_times()
+    first = _system_times()
     time.sleep(sample)
-    second = sample_times()
+    second = _system_times()
     if first is None or second is None:
         return [Check("Загрузка процессора", "Не удалось измерить", "Н/Д")]
-    idle = second[0] - first[0]
-    total = (second[1] - first[1]) + (second[2] - first[2])
-    if total <= 0:
+    load = _cpu_percent(first, second)
+    if load is None:
         return [Check("Загрузка процессора", "Не удалось измерить", "Н/Д")]
-    load = max(0.0, min(100.0, (1 - idle / total) * 100))
     status = "ПРОБЛЕМА" if load >= 95 else "ВНИМАНИЕ" if load >= 85 else "OK"
     return [Check("Загрузка процессора", f"{load:.0f}%", status)]
 
@@ -199,10 +223,10 @@ def check_pagefile() -> list[Check]:
     return [Check("Виртуальная память", value, status)]
 
 
-def check_disks() -> list[Check]:
+def _disk_usage() -> list[tuple[str, int, int]]:
     if not IS_WIN:
-        return [Check("Диски", "Только Windows", "Н/Д")]
-    checks: list[Check] = []
+        return []
+    result: list[tuple[str, int, int]] = []
     for code in range(ord("C"), ord("Z") + 1):
         letter = chr(code)
         root = f"{letter}:\\"
@@ -213,9 +237,18 @@ def check_disks() -> list[Check]:
             continue
         if total.value == 0:
             continue
-        pct = free.value / total.value * 100
+        result.append((letter, free.value, total.value))
+    return result
+
+
+def check_disks() -> list[Check]:
+    if not IS_WIN:
+        return [Check("Диски", "Только Windows", "Н/Д")]
+    checks: list[Check] = []
+    for letter, free, total in _disk_usage():
+        pct = free / total * 100
         status = "ПРОБЛЕМА" if pct < 5 else "ВНИМАНИЕ" if pct < 12 else "OK"
-        value = f"{pct:.0f}% свободно ({fmt_gb(free.value)} из {fmt_gb(total.value)})"
+        value = f"{pct:.0f}% свободно ({fmt_gb(free)} из {fmt_gb(total)})"
         checks.append(Check(f"Диск {letter}:", value, status))
     if not checks:
         checks.append(Check("Диски", "Не найдены", "Н/Д"))
@@ -622,6 +655,189 @@ def check_eventlog() -> list[Check]:
     return [Check("Ошибки в журнале (24 ч)", f"{count} ошибок и критических событий", status)]
 
 
+# ---------------------------------------------------------------- record
+
+
+def _fmt_sample(value: float | None) -> str:
+    return "" if value is None else f"{value:.1f}"
+
+
+def _fill_gaps(values: list[float | None]) -> list[float]:
+    result: list[float] = []
+    last = 0.0
+    for value in values:
+        if value is not None:
+            last = value
+        result.append(last)
+    return result
+
+
+def _resample(values: list[float], width: int) -> list[float]:
+    if len(values) <= width:
+        return list(values)
+    step = len(values) / width
+    result: list[float] = []
+    for index in range(width):
+        start = int(index * step)
+        end = max(start + 1, int((index + 1) * step))
+        result.append(max(values[start:end]))
+    return result
+
+
+def vertical_chart(
+    title: str,
+    values: list[float],
+    times: list[float],
+    width: int,
+    height: int = 8,
+    vmax: float = 100.0,
+) -> list[str]:
+    if not values:
+        return []
+    cols = _resample(values, width)
+    lines = [title]
+    for row in range(height, 0, -1):
+        threshold = vmax * (row - 1) / height
+        bar = "".join("█" if value >= threshold else " " for value in cols)
+        lines.append(f"{vmax * row / height:4.0f} |" + bar)
+    lines.append(" " * 5 + "+" + "-" * len(cols))
+    if times:
+        left = f"{times[0]:.0f}с"
+        right = f"{times[-1]:.0f}с"
+        inner = max(0, len(cols) - len(left) - len(right))
+        lines.append(" " * 6 + left + " " * inner + right)
+    return lines
+
+
+def _stat_check(
+    name: str,
+    values: list[float | None],
+    unit: str,
+    warn: float,
+    problem: float,
+) -> Check:
+    known = [v for v in values if v is not None]
+    if not known:
+        return Check(name, "Нет данных", "Н/Д")
+    low, high = min(known), max(known)
+    avg = sum(known) / len(known)
+    status = "ПРОБЛЕМА" if high >= problem else "ВНИМАНИЕ" if high >= warn else "OK"
+    if unit == "%":
+        value = f"ср {avg:.0f}%, макс {high:.0f}% (мин {low:.0f}%)"
+    else:
+        value = f"ср {avg:.1f} {unit}, макс {high:.1f} {unit} (мин {low:.1f})"
+    return Check(name, value, status)
+
+
+def run_record(color: bool, path: str = RECORD_FILE) -> int:
+    stop = threading.Event()
+
+    def wait_stop() -> None:
+        try:
+            for line in sys.stdin:
+                if line.strip().lower() == "stop":
+                    break
+        except (OSError, ValueError):
+            pass
+        stop.set()
+
+    threading.Thread(target=wait_stop, daemon=True).start()
+
+    letters = [letter for letter, _, _ in _disk_usage()]
+    abs_path = os.path.abspath(path)
+    print(f"Запись каждые {RECORD_INTERVAL:.1f} с в {abs_path}.")
+    print("Введите stop и нажмите Enter, чтобы закончить (или Ctrl+C).")
+
+    times: list[float] = []
+    rows: list[dict[str, float | None]] = []
+    prev = _system_times()
+    started = time.perf_counter()
+    next_tick = started + RECORD_INTERVAL
+    try:
+        with open(abs_path, "w", encoding="utf-8", newline="\n") as handle:
+            while not stop.is_set():
+                now = time.perf_counter()
+                if now < next_tick:
+                    stop.wait(next_tick - now)
+                    if stop.is_set():
+                        break
+                    now = time.perf_counter()
+                if next_tick < now - RECORD_INTERVAL:
+                    next_tick = now
+                next_tick += RECORD_INTERVAL
+                cur = _system_times()
+                cpu = _cpu_percent(prev, cur) if prev is not None and cur is not None else None
+                if cur is not None:
+                    prev = cur
+                disks = {
+                    letter: free / total * 100
+                    for letter, free, total in _disk_usage()
+                }
+                row: dict[str, float | None] = {
+                    "cpu": cpu,
+                    "mem": _memory_percent(),
+                    "page": _pagefile_percent(),
+                    "temp": _read_temp_cache(),
+                }
+                for letter in letters:
+                    row[f"disk_{letter}"] = disks.get(letter)
+                elapsed = now - started
+                times.append(elapsed)
+                rows.append(row)
+                fields = [f"{elapsed:.1f}"] + [
+                    _fmt_sample(row[key]) for key in ("cpu", "mem", "page", "temp")
+                ] + [_fmt_sample(row[f"disk_{letter}"]) for letter in letters]
+                handle.write(";".join(fields) + "\n")
+                handle.flush()
+    except KeyboardInterrupt:
+        pass
+    except OSError as exc:
+        print(f"Не удалось писать файл: {exc}")
+        return 1
+
+    print(f"Запись остановлена. Замеров: {len(rows)}.")
+    if not rows:
+        print("Нет данных для графиков.")
+        return 0
+
+    checks = [
+        _stat_check("ЦП (запись)", [r["cpu"] for r in rows], "%", 85, 95),
+        _stat_check("Память (запись)", [r["mem"] for r in rows], "%", 80, 92),
+        _stat_check("Подкачка (запись)", [r["page"] for r in rows], "%", 80, 92),
+    ]
+    if any(r["temp"] is not None for r in rows):
+        checks.append(_stat_check("Температура (запись)", [r["temp"] for r in rows], "°C", 75, 85))
+    for letter in letters:
+        known = [r[f"disk_{letter}"] for r in rows if r[f"disk_{letter}"] is not None]
+        if not known:
+            continue
+        low = min(known)
+        status = "ПРОБЛЕМА" if low < 5 else "ВНИМАНИЕ" if low < 12 else "OK"
+        checks.append(Check(
+            f"Диск {letter}: (запись)",
+            f"свободно {known[0]:.1f}% → {known[-1]:.1f}% (мин {low:.1f}%)",
+            status,
+        ))
+
+    print()
+    render(checks, color)
+
+    cols, _ = shutil.get_terminal_size((100, 24))
+    width = max(20, min(60, cols - 12))
+    for title, key in (("Загрузка ЦП, %", "cpu"), ("Память, %", "mem")):
+        values = [r[key] for r in rows]
+        if any(v is not None for v in values):
+            print()
+            print("\n".join(vertical_chart(title, _fill_gaps(values), times, width)))
+    temp_values = [r["temp"] for r in rows]
+    if any(v is not None for v in temp_values):
+        print()
+        print("\n".join(vertical_chart("Температура, °C", _fill_gaps(temp_values), times, width)))
+    print()
+    print(f"Файл с данными: {abs_path}")
+    return 0
+
+
 # ---------------------------------------------------------------- output
 
 
@@ -678,8 +894,8 @@ def main(argv: list[str] | None = None) -> int:
         "mode",
         nargs="?",
         default="base",
-        choices=["quick", "base", "full"],
-        help="quick - только главное; base - базовый набор (по умолчанию); full - расширенный набор",
+        choices=["quick", "base", "full", "record"],
+        help="quick - только главное; base - базовый набор (по умолчанию); full - расширенный набор; record - запись показаний в файл и графики после stop",
     )
     parser.add_argument("--no-color", action="store_true", help="отключить цвет")
     parser.add_argument(
@@ -694,6 +910,12 @@ def main(argv: list[str] | None = None) -> int:
         return _write_temp_cache()
     if args.setup_elevated:
         return _setup_elevated()
+
+    color = (not args.no_color) and os.environ.get("NO_COLOR") is None and sys.stdout.isatty()
+    if color:
+        enable_ansi()
+    if args.mode == "record":
+        return run_record(color)
 
     started = time.perf_counter()
     checks: list[Check] = []
@@ -717,9 +939,6 @@ def main(argv: list[str] | None = None) -> int:
         checks += check_eventlog()
 
     elapsed = time.perf_counter() - started
-    color = (not args.no_color) and os.environ.get("NO_COLOR") is None and sys.stdout.isatty()
-    if color:
-        enable_ansi()
 
     print(f"Проверка ПК | режим: {MODE_TITLES[args.mode]}")
     render(checks, color)
